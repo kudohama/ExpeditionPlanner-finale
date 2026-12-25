@@ -1,0 +1,431 @@
+// Build in an x64 MSVC developer shell from the solution folder:
+// cl /std:c++20 /utf-8 /EHsc /O2 /MD tests\ExpeditionRouterTests.cpp /Fe:x64\RouterTests.exe /Fo:x64\RouterTests.obj
+#define NOMINMAX
+#include "../Plugins/ExpeditionPlanner/src/ExpeditionRouter.h"
+#include <iostream>
+#include <stdexcept>
+
+using namespace ExpRouter;
+using namespace std::chrono;
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error("Failed at line " + std::to_string(__LINE__) + ": " #expr); } while (0)
+
+static std::vector<RuneshapeAbi> stations;
+static std::unordered_map<uint64_t, std::vector<RuneshapeRewardAbi>> recipes;
+static PluginSDK::Entity Entity(uint32_t id, const wchar_t* path, float x, float y,
+                                PluginSDK::EntityType type = PluginSDK::EntityType::Renderable) {
+    PluginSDK::Entity e;
+    e.IsValid = true;
+    e.EntityType = type;
+    e.Path = path;
+    e.Id = id;
+    e.GridPositionX = x;
+    e.GridPositionY = y;
+    return e;
+}
+
+struct Fixture {
+    PluginSDK::Context ctx;
+    RuneshapeServiceAbi runes{};
+    PricesServiceAbi prices{};
+    NinjaPricerClient ninja;
+    ExpeditionAnalyzer analyzer;
+    PlannerSettings settings;
+    PluginSDK::Snapshot snap;
+
+    Fixture() {
+        stations.clear();
+        recipes.clear();
+        runes.enumerate_runeshapes = [](PsdkRuneshapeVisitorFn cb, void* data) {
+            for (const auto& rs : stations) cb(&rs, data);
+        };
+        runes.enumerate_rewards = [](uint64_t id, PsdkRuneshapeRewardVisitorFn cb, void* data) {
+            for (const auto& rw : recipes[id]) cb(&rw, data);
+        };
+        prices.get_rates = [](float* divine, float* exalt) { *divine = 100; *exalt = 1; };
+        ctx.Prices.Init(&prices, nullptr);
+        ctx.Runeshape.Init(&runes, nullptr);
+        snap.AreaChangeCounter = 1;
+        snap.CurrentAreaName = "Map";
+        snap.Player = Entity(1, L"Player", 500, 500);
+        snap.Entities.push_back(Entity(2, L"Metadata/MiscellaneousObjects/Expedition/ExpeditionDetonator", 500, 500));
+    }
+
+    void Station(uint32_t id, float x, float y, int holes, int slot = -1) {
+        RuneshapeAbi rs{};
+        rs.entity_id = id;
+        rs.hole_count = holes;
+        if (slot != -1) {
+            rs.propagating_slot_count = 1;
+            rs.propagating_slots[0] = slot;
+        }
+        stations.push_back(rs);
+        snap.Entities.push_back(Entity(id, L"Metadata/Expedition2/Expedition2Encounter", x, y,
+                                       PluginSDK::EntityType::ExpeditionMarker));
+    }
+    void Reward(uint32_t id, const char* name, float chaos, const char* propagation = "", int weight = 0) {
+        RuneshapeRewardAbi rw{};
+        strcpy_s(rw.name, name);
+        strcpy_s(rw.propagating_runes, propagation);
+        rw.propagating_count = *propagation ? 1 : 0;
+        rw.combo_weight = weight;
+        rw.count = 1;
+        rw.priced = chaos > 0;
+        rw.total_chaos = chaos;
+        recipes[id].push_back(rw);
+        for (auto& rs : stations) if (rs.entity_id == id) ++rs.reward_count;
+    }
+    void Update(WalkGridView grid = {}) {
+        analyzer.Update(snap, &ctx, ninja, settings, grid, false);
+        analyzer.PollRoute();
+    }
+    const PlanResult& Wait() {
+        const auto limit = steady_clock::now() + seconds(5);
+        while (analyzer.Searching()) {
+            CHECK(steady_clock::now() < limit);
+            std::this_thread::yield();
+            analyzer.PollRoute();
+        }
+        const auto& p = analyzer.LastPlan();
+        CHECK(p.route.size() + p.placedBombs.size() <= static_cast<size_t>(p.effective.maxCharges));
+        for (const auto& node : p.route) CHECK(node.stepDist <= p.effective.maxStep + 0.001f);
+        return p;
+    }
+    const PlanResult& Run() { Update(); return Wait(); }
+};
+
+static void RewardsAndOverrides() {
+    Fixture f;
+    f.Station(10, 590, 500, 2);
+    stations.back().best_rune_count = 2;
+    stations.back().best_runes[0] = 4;
+    stations.back().best_runes[1] = 7;
+    f.Reward(10, "Top reward", 25);
+    f.Reward(10, "Low price", 2, "Opulence", 99);
+    f.Station(11, 410, 500, 8, 0);
+    f.Reward(11, "Many slots", 1, "Cold", 250);
+    const auto& p = f.Run();
+    CHECK(p.route.size() == 1 && p.route[0].hitsValuableRuneshape);
+    CHECK(p.runeshapes[0].bestName == "Top reward" && p.runeshapes[0].inRoute);
+    CHECK((p.runeshapes[0].runeIds == std::vector<int>{4,7}));
+    CHECK(p.totalRouteDiv == 0.25f && p.totalRouteScore > 0 && p.route[0].coveredCount == 1);
+    f.analyzer.ManualOverrides[10] = -1;
+    f.analyzer.InvalidateRoute();
+    CHECK(f.Run().route.empty());
+    f.analyzer.ManualOverrides[11] = 1;
+    f.analyzer.InvalidateRoute();
+    CHECK(f.Run().route.front().gridX < 500);
+    f.settings.ActivePreset = RoutePreset::RuneshapeOnly;
+    f.analyzer.ManualOverrides[11] = -1;
+    f.analyzer.InvalidateRoute();
+    CHECK(f.Run().route.empty());
+}
+
+static void Stacking() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneStacking;
+    f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
+    f.Station(10, 580, 500, 3, 0);
+    stations.back().best_rune_count = 2;
+    stations.back().best_runes[0] = 9;
+    stations.back().best_runes[1] = 1;
+    stations.back().anchor_rune_idx = 1;
+    strcpy_s(stations.back().anchor_name, "Cold");
+    f.Reward(10, "Expensive", 500, "Power", 90);
+    f.Reward(10, "Propagation", 0, "Cold, Opulence");
+    f.Station(11, 500, 580, 9, 0);
+    f.Reward(11, "Duplicate slot", 900, "Time", 200);
+    f.Station(12, 585, 595, 4, 1);
+    f.Reward(12, "New slot", 1, "Power", 1);
+    f.snap.Entities.push_back(Entity(13, L"Metadata/Chests/Expedition/Karui", 450, 500, PluginSDK::EntityType::Chest));
+    const auto& p = f.Run();
+    CHECK(p.stacking && p.targets.empty() && p.runeshapes[0].bestName == "Propagation");
+    CHECK(p.route.size() == 3 && p.runeshapes[0].opulence);
+    CHECK(p.totalKarui == 1 && p.coveredKarui == 0);
+    CHECK(p.runeshapes[0].runeIds == std::vector<int>{1}); // Different recipe from the host.
+    CHECK(Dist2D(p.route[0].gridX, p.route[0].gridY, 580, 500) <= p.effective.blastR);
+    CHECK(Dist2D(p.route[1].gridX, p.route[1].gridY, 585, 595) <= p.effective.blastR);
+    f.analyzer.ManualOverrides[10] = -1;
+    f.analyzer.InvalidateRoute();
+    CHECK(f.Run().route.size() == 2 && !f.analyzer.LastPlan().runeshapes.back().inRoute);
+}
+
+static void SameCountAndPlacementBudget() {
+    Fixture f;
+    f.settings.AutoCalcParams = false;
+    f.settings.NormalProfile.MaxCharges = 1;
+    f.settings.ActivePreset = RoutePreset::RuneStacking;
+    f.Station(10, 585, 500, 7, 2);
+    f.Station(11, 415, 500, 3, 0);
+    f.Reward(10, "Big reward", 100, "Cold", 5);
+    f.Reward(11, "Small reward", 2, "Time", 40);
+    CHECK(f.Run().route.front().gridX < 500);
+    stations[0].combo_weight = 90;
+    recipes[10][0].combo_weight = 90;
+    CHECK(f.Run().route.front().gridX > 500);
+    f.snap.Entities.push_back(Entity(17, L"ExpeditionExplosive", 580, 500));
+    CHECK(f.Run().route.empty() && f.analyzer.LastPlan().runeshapes.front().inRoute);
+    f.snap.Entities.pop_back();
+    f.settings.ActivePreset = RoutePreset::Auto;
+    f.analyzer.InvalidateRoute();
+    f.Update();
+    f.settings.ActivePreset = RoutePreset::RuneStacking;
+    f.analyzer.ManualOverrides[11] = 1;
+    f.analyzer.InvalidateRoute();
+    f.Update();
+    CHECK(f.Wait().route.front().gridX < 500 && f.analyzer.LastPlan().stacking);
+}
+
+static void Lifecycle() {
+    Fixture f;
+    f.snap.Entities.erase(f.snap.Entities.begin()); // No detonator seen yet.
+    f.Station(5, 565, 500, 3);
+    f.Reward(5, "Reward", 100);
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasExpedition && !p.hasDetonator && !p.canPlan && p.route.empty());
+    }
+    auto det = Entity(2, L"Metadata/MiscellaneousObjects/Expedition/ExpeditionDetonator", 500, 500);
+    det.IsSleeping = true;
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
+    auto sleepingInd = Entity(55, L"ExpeditionPlacementIndicator", 565, 500);
+    sleepingInd.IsSleeping = true;
+    f.snap.Entities.push_back(sleepingInd);
+    {
+        const auto& p = f.Run();
+        CHECK(p.canPlan && !p.route.empty() && !p.hasIndicator);
+    }
+    f.snap.Entities.pop_back(); // Remove sleeping indicator.
+    f.snap.Player.GridPositionX = 1; // Far from detonator (~499 units away).
+    f.snap.Entities.push_back(Entity(50, L"ExpeditionPlacementIndicator", 565, 500));
+    {
+        const auto& p = f.Run();
+        CHECK(p.canPlan && !p.route.empty() && p.hasIndicator);
+    }
+    // Detonator leaves snapshot while player is far away: cache preserves route.
+    f.snap.Entities.erase(f.snap.Entities.begin());
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasDetonator && p.canPlan && !p.route.empty());
+    }
+    // Restore detonator near player and verify bomb placement, far persistence, and undo.
+    f.snap.Player.GridPositionX = 500;
+    det.IsSleeping = false;
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
+    f.snap.Entities.push_back(Entity(51, L"ExpeditionExplosive", 565, 500));
+    CHECK(f.Run().route.empty() && f.analyzer.LastPlan().placedBombs.size() == 1);
+    CHECK(f.analyzer.LastPlan().totalRouteDiv == 1 && f.analyzer.LastPlan().runeshapes[0].inRoute);
+    f.snap.Entities.back() = Entity(52, L"ExpeditionExplosive", 440, 500);
+    CHECK(!f.Run().route.empty() && f.analyzer.LastPlan().route.front().index == 2);
+    // Detonator leaves snapshot while player is far away with an active bomb.
+    f.snap.Player.GridPositionX = 1;
+    f.snap.Entities.erase(f.snap.Entities.begin());
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasDetonator && p.canPlan && p.placedBombs.size() == 1 && !p.route.empty());
+    }
+    // Back next to where the missing detonator was: prune it.
+    f.snap.Player.GridPositionX = 500;
+    f.snap.Entities.pop_back(); // Undo bomb 52.
+    f.snap.Entities.pop_back(); // Remove indicator 50.
+    CHECK(f.Run().route.empty() && !f.analyzer.LastPlan().hasDetonator && !f.analyzer.LastPlan().canPlan);
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
+    CHECK(!f.Run().route.empty());
+    f.snap.Entities.push_back(Entity(52, L"ExpeditionExplosive", 440, 500));
+    CHECK(!f.Run().route.empty() && f.analyzer.LastPlan().route.front().index == 2);
+    f.snap.Entities.pop_back();
+    CHECK(f.Run().route.front().index == 1);
+    stations[0].completed = 1; // count did not change
+    CHECK(!f.Run().hasExpedition && f.analyzer.LastPlan().route.empty());
+    stations.clear();
+    CHECK(!f.Run().hasExpedition);
+    ++f.snap.AreaChangeCounter;
+    CHECK(f.Run().hasExpedition);
+}
+
+static void FinishedLogbookAndSecondEncounter() {
+    Fixture f;
+    f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
+    for (int i = 0; i < 7; ++i) {
+        f.Station(10+i, 560.f + i*30, 500, 5);
+        stations.back().completed = 1;
+    }
+    for (int i = 0; i < 3; ++i) f.snap.Entities.push_back(Entity(100+i, L"ExpeditionExplosive", 500, 550.f + i*75));
+    f.snap.Entities.push_back(Entity(20, L"Metadata/Chests/Expedition/Currency", 470, 450, PluginSDK::EntityType::Chest));
+    CHECK(!f.Run().hasExpedition && f.analyzer.LastPlan().route.empty() && f.analyzer.LastPlan().placedBombs.empty());
+    f.snap.Entities.push_back(Entity(3, L"ExpeditionDetonator", 1600, 500));
+    f.Station(50, 1650, 500, 3);
+    f.Reward(50, "Second", 50);
+    f.snap.Player.GridPositionX = 1600;
+    CHECK(f.Run().route.size() == 1 && f.analyzer.LastPlan().placedBombs.empty());
+    f.snap.Player.GridPositionX = 500;
+    CHECK(!f.Run().hasExpedition);
+}
+
+static void DetonationKeepsUnclaimedRecipes() {
+    Fixture f;
+    f.Station(5, 565, 500, 3);
+    f.Reward(5, "Claim later", 100);
+    f.snap.Entities.push_back(Entity(6, L"ExpeditionExplosive", 565, 500));
+    f.snap.Entities.push_back(Entity(7, L"Metadata/Monsters/LeagueExpeditionNew/Monster", 565, 500, PluginSDK::EntityType::Monster));
+    CHECK(f.Run().canPlan);
+    CHECK(f.Run().canPlan); // A stationary live charge has not been consumed.
+    f.snap.Entities.erase(f.snap.Entities.begin() + 2);
+    const auto& p = f.Run();
+    CHECK(!p.hasExpedition && !p.canPlan && p.route.empty());
+    CHECK(p.runeshapes.size() == 1 && p.runeshapes[0].bestName == "Claim later");
+}
+
+static void NoStationsAndCancellation() {
+    Fixture f;
+    f.snap.Entities.push_back(Entity(3, L"Metadata/Chests/Expedition/Currency", 550, 500, PluginSDK::EntityType::Chest));
+    f.snap.Entities.push_back(Entity(315, L"Metadata/Chests/Expedition/Chest", 551, 500, PluginSDK::EntityType::Chest));
+    CHECK(!f.Run().route.empty());
+    CHECK(f.analyzer.LastPlan().totalOtherChests == 1 && f.analyzer.LastPlan().totalCurrChests == 1);
+    f.snap.Entities.push_back(Entity(4, L"ExpeditionExplosive", 550, 500));
+    f.Run();
+    f.snap.Entities.back() = Entity(5, L"Metadata/Monsters/LeagueExpeditionNew/Monster", 550, 500, PluginSDK::EntityType::Monster);
+    CHECK(!f.Run().hasExpedition);
+    ++f.snap.AreaChangeCounter;
+    for (int i = 0; i < 65; ++i)
+        f.snap.Entities.push_back(Entity(10+i, L"Metadata/Chests/Expedition/Currency", 350.f + i%8*40, 350.f+i/8*40, PluginSDK::EntityType::Chest));
+    std::vector<uint8_t> grid(1024*1024/2, 0xff);
+    f.Update({grid.data(), 1024, 1024, grid.size()});
+    grid.clear();
+    grid.shrink_to_fit();
+    ++f.snap.AreaChangeCounter;
+    f.snap.Entities.clear();
+    CHECK(!f.Run().hasExpedition && f.analyzer.LastPlan().route.empty());
+}
+
+static const RuneshapeInfo& Info(const PlanResult& p, uint64_t id) {
+    for (const auto& rs : p.runeshapes) if (rs.entityId == id) return rs;
+    throw std::runtime_error("Station not found");
+}
+
+// The finale must be under the last charge and under no earlier one.
+static void CheckFinaleLast(const PlanResult& p, uint64_t id) {
+    const auto& rs = Info(p, id);
+    CHECK(rs.finale && rs.inRoute && !p.route.empty());
+    for (size_t i = 0; i < p.route.size(); ++i) {
+        const bool hit = Dist2D(p.route[i].gridX, p.route[i].gridY, rs.gridX, rs.gridY) <= p.effective.blastR;
+        CHECK(hit == (i + 1 == p.route.size()));
+    }
+}
+
+static void RuneFinaleOrder() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
+    // The largest remnant sits right next to the detonator, yet goes last.
+    f.Station(10, 560, 500, 10, 0);
+    f.Reward(10, "Short", 900, "Time", 90);
+    recipes[10].back().recipe_size = 4;
+    f.Reward(10, "Long", 1, "Soul");
+    recipes[10].back().recipe_size = 10;
+    f.Station(11, 500, 620, 4, 1);
+    f.Reward(11, "Power A", 500, "Power", 200);
+    f.Reward(11, "Cold A", 1, "Cold");
+    // Same slot index, different rune: still a new modifier.
+    f.Station(12, 620, 640, 5, 1);
+    f.Reward(12, "Power B", 1, "Power", 200);
+    f.snap.Entities.push_back(Entity(13, L"Metadata/Chests/Expedition/Karui", 450, 500, PluginSDK::EntityType::Chest));
+    const auto& p = f.Run();
+    CHECK(p.finaleMode && p.stacking && p.targets.empty());
+    CheckFinaleLast(p, 10);
+    CHECK(p.finaleHoles == 10 && p.inheritedRunes == 2);
+    CHECK(Info(p, 11).inRoute && Info(p, 11).bestName == "Cold A"); // Power would repeat.
+    CHECK(Info(p, 12).inRoute && Info(p, 12).bestName == "Power B");
+    CHECK(Info(p, 10).bestName == "Long");
+
+    // Skip removes a carrier; skipping the largest remnant promotes the next one.
+    f.analyzer.ManualOverrides[12] = -1;
+    f.analyzer.InvalidateRoute();
+    CHECK(!Info(f.Run(), 12).inRoute && f.analyzer.LastPlan().inheritedRunes == 1);
+    f.analyzer.ManualOverrides[12] = 0;
+    f.analyzer.ManualOverrides[10] = -1;
+    f.analyzer.InvalidateRoute();
+    CheckFinaleLast(f.Run(), 12);
+}
+
+static void RuneFinaleBudgetAndReplan() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    f.settings.AutoCalcParams = false;
+    f.settings.NormalProfile.MaxCharges = 3;
+    f.Station(10, 500, 1400, 10, 0); // Out of reach.
+    f.Reward(10, "Far", 1, "Time");
+    f.Station(11, 600, 500, 3, 0);
+    f.Reward(11, "One", 1, "Power");
+    f.Station(12, 700, 500, 8, 1);
+    f.Reward(12, "End", 1, "Cold");
+    f.Station(13, 400, 500, 2, 1); // Going back costs too many charges.
+    f.Reward(13, "Behind", 1, "Soul");
+    CheckFinaleLast(f.Run(), 12);
+    CHECK(f.analyzer.LastPlan().inheritedRunes == 1 && !Info(f.analyzer.LastPlan(), 10).finale);
+
+    // Follow the plan charge by charge; it must stay on the same finale.
+    uint32_t id = 50;
+    while (!f.analyzer.LastPlan().route.empty()) {
+        CHECK(id < 53);
+        const auto node = f.analyzer.LastPlan().route.front();
+        f.snap.Entities.push_back(Entity(id++, L"ExpeditionExplosive", node.gridX, node.gridY));
+        const auto& p = f.Run();
+        CHECK(Info(p, 12).finale && p.inheritedRunes == 1);
+    }
+    // Finished: smaller remnants never follow, and the advice stays on screen.
+    const auto& p = f.analyzer.LastPlan();
+    CHECK(Info(p, 12).inRoute && Info(p, 11).inRoute && !Info(p, 13).inRoute && p.finaleHoles == 8);
+}
+
+static void RuneFinalePriority() {
+    CHECK(ClassifyRune("Opulent") == RuneTier::SPlus && ClassifyRune("Opulence") == RuneTier::SPlus);
+    for (const auto r : {"Power", "death", "Rune of Bond"}) CHECK(ClassifyRune(r) == RuneTier::S);
+    for (const auto r : {"Time", "Oath", "Rebirth"}) CHECK(ClassifyRune(r) == RuneTier::A);
+    for (const auto r : {"Soul", "Cold", "Sometimes", ""}) CHECK(ClassifyRune(r) == RuneTier::B);
+
+    // One carrier: the recipe follows the tier, not price or the host's weight.
+    const char* order[] = {"Opulent", "Bond", "Rebirth", "Cold"};
+    for (int first = 0; first < 4; ++first) {
+        Fixture f;
+        f.settings.ActivePreset = RoutePreset::RuneFinale;
+        f.Station(10, 600, 500, 4, 0);
+        for (int r = 3; r >= first; --r) f.Reward(10, order[r], 100.f * r, order[r], r == 3 ? 200 : 0);
+        f.Station(11, 700, 500, 9, 0);
+        f.Reward(11, "End", 1, "Soul");
+        CHECK(Info(f.Run(), 10).bestName == order[first]);
+        CheckFinaleLast(f.analyzer.LastPlan(), 11);
+    }
+    // Two B runes still beat one S+ when only one of the two routes fits.
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    f.settings.AutoCalcParams = false;
+    f.settings.NormalProfile.MaxCharges = 3;
+    f.Station(10, 600, 500, 3, 0);
+    f.Reward(10, "B1", 1, "Cold");
+    f.Station(11, 700, 500, 3, 0);
+    f.Reward(11, "B2", 1, "Soul");
+    f.Station(12, 600, 620, 3, 0);
+    f.Reward(12, "Best", 1, "Opulent");
+    f.Station(13, 800, 500, 9, 0);
+    f.Reward(13, "End", 1, "Time");
+    CHECK(f.Run().inheritedRunes == 2 && !Info(f.analyzer.LastPlan(), 12).inRoute);
+}
+
+int main() {
+    try {
+        RewardsAndOverrides();
+        Stacking();
+        SameCountAndPlacementBudget();
+        Lifecycle();
+        FinishedLogbookAndSecondEncounter();
+        DetonationKeepsUnclaimedRecipes();
+        NoStationsAndCancellation();
+        RuneFinaleOrder();
+        RuneFinaleBudgetAndReplan();
+        RuneFinalePriority();
+        std::cout << "All router tests passed.\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

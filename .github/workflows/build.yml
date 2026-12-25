@@ -1,0 +1,53 @@
+name: Build DLL
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Release x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual C++ tools not found.' }
+          # The project asks for v145 (VS 2026); fall back to v143 (VS 2022).
+          $toolset = 'v145', 'v143' | Where-Object {
+            Test-Path "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.$_.default.txt" } | Select-Object -First 1
+          if (!$toolset) { throw "No supported toolset in $vs" }
+          Write-Host "Using $toolset from $vs"
+          & "$vs\MSBuild\Current\Bin\MSBuild.exe" ExpeditionPlanner.sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset
+          if ($LASTEXITCODE) { throw 'Build failed.' }
+          "VS_PATH=$vs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'dist\Plugins\ExpeditionPlanner'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll $out
+          Copy-Item -Recurse Plugins\ExpeditionPlanner\lang $out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExpeditionPlanner-rune-finale
+          path: dist
+          if-no-files-found: error
+
+      - name: Test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module "$env:VS_PATH\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VS_PATH -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          .\tests\Run.ps1
