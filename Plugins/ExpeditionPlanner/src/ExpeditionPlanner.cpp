@@ -1148,7 +1148,12 @@ private:
                 } else if (plan.stacking) {
                     const auto& runes = !rs.rewards.empty() && !rs.rewards.front().propagatingRunes.empty()
                         ? rs.rewards.front().propagatingRunes : rs.anchorName;
-                    std::snprintf(buf, sizeof(buf), "[+%d] %s", rs.propagationCount, runes.c_str());
+                    if (rs.order > 0 && rs.rarityBonus > 0)
+                        std::snprintf(buf, sizeof(buf), "[#%d +%.0f%%] %s", rs.order, rs.rarityBonus, runes.c_str());
+                    else if (rs.order > 0)
+                        std::snprintf(buf, sizeof(buf), "[#%d] %s", rs.order, runes.c_str());
+                    else
+                        std::snprintf(buf, sizeof(buf), "[+%d] %s", rs.propagationCount, runes.c_str());
                 } else if (rs.bestDiv >= 0.01f) {
                     std::snprintf(buf, sizeof(buf), "[%s] %.2fd %s",
                                   ExpRouter::TierName(rs.tier), rs.bestDiv, rs.bestName.c_str());

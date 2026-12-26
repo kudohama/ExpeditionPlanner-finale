@@ -439,6 +439,48 @@ static void LateExpeditionMods() {
     hostMods.clear();
 }
 
+static void RuneFinaleRarityOrder() {
+    const char* names[] = {"Power", "Cold", "Soul", "Time"};
+    Fixture f;
+    HostAbi host{};
+    host.size_bytes = sizeof(host);
+    host.enumerate_area_mods_ex = [](PsdkAreaModExVisitorFn cb, void* data) {
+        for (const auto& [id, value] : hostMods) {
+            AreaModAbi m{};
+            m.value = value;
+            m.stat_id = id;
+            cb(&m, data);
+        }
+    };
+    hostMods = {{"map_expedition2_remnant_number_of_magic_and_rare_packs_+%_and_rare_monster_modifiers_chance_%_per_remnant_completed", 50}};
+    f.ctx.Game.Init(nullptr, &host);
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    // Either order is reachable; the 8-slot remnant is nearer but belongs late.
+    f.Station(10, 590, 500, 8, 0);
+    f.Station(11, 560, 580, 2, 0);
+    f.Station(12, 660, 560, 9, 0);
+    for (int i = 0; i < 3; ++i) f.Reward(10 + i, "R", 1, names[i]);
+    CheckFinaleLast(f.Run(), 12);
+    const auto& p = f.analyzer.LastPlan();
+    CHECK(p.effective.maxCharges == 5 && p.effective.rarityPerRemnant == 50.0f);
+    CHECK(Info(p, 11).order == 1 && Info(p, 11).rarityBonus == 0.0f);
+    CHECK(Info(p, 10).order == 2 && Info(p, 10).rarityBonus == 50.0f);
+    CHECK(Info(p, 12).order == 3 && Info(p, 12).rarityBonus == 100.0f);
+
+    // Equal runes: the longer recipe wins. Runes that do not pass are not chased.
+    recipes[11].clear();
+    f.Reward(11, "Short", 90, "Cold");
+    recipes[11].back().recipe_size = 1;
+    f.Reward(11, "Full", 1, "Cold");
+    recipes[11].back().recipe_size = 2;
+    f.analyzer.InvalidateRoute();
+    CHECK(Info(f.Run(), 11).bestName == "Full");
+    hostMods.push_back({"map_expedition_remnants_do_not_pass_runic_modifiers", 1});
+    std::this_thread::sleep_for(milliseconds(1100));
+    CHECK(f.Run().inheritedRunes == 0 && Info(f.analyzer.LastPlan(), 12).order == 3);
+    hostMods.clear();
+}
+
 static void RuneFinaleSingleCharge() {
     Fixture f;
     f.settings.ActivePreset = RoutePreset::RuneFinale;
@@ -519,6 +561,7 @@ int main() {
         RuneFinaleRecipeValue();
         ExpeditionMods();
         LateExpeditionMods();
+        RuneFinaleRarityOrder();
         RuneFinaleSingleCharge();
         std::cout << "All router tests passed.\n";
     } catch (const std::exception& e) {

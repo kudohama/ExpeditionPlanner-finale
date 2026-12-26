@@ -253,8 +253,14 @@ struct Panel {
         if (analyzer.Searching()) return I18n::Tr("win_searching");
         if (!plan.canPlan) return I18n::Tr("win_preview");
         if (plan.finaleMode && plan.finaleHoles > 0)
-            return I18n::TrF("win_finale", {{"runes", std::to_string(plan.inheritedRunes)},
-                                          {"slots", std::to_string(plan.finaleHoles)}});
+        {
+            auto text = I18n::TrF("win_finale", {{"runes", std::to_string(plan.inheritedRunes)},
+                                               {"slots", std::to_string(plan.finaleHoles)}});
+            for (const auto& rs : plan.runeshapes)
+                if (rs.finale && rs.rarityBonus > 0)
+                    text += " · " + I18n::TrF("win_finale_rarity", {{"rarity", Number(rs.rarityBonus)}});
+            return text;
+        }
         if (plan.stacking) {
             const auto hits = std::count_if(plan.runeshapes.begin(), plan.runeshapes.end(),
                                             [](const auto& rs) { return rs.inRoute; });
@@ -501,7 +507,7 @@ struct Panel {
                          rs.tier == ExpRouter::Tier::B ? IM_COL32(116,196,247,255) : muted;
             if (plan.stacking) tier = rs.finale || rs.opulence ? gold : IM_COL32(116,196,247,255);
             if (ov < 0) tier = muted;
-            const auto tag = rs.finale ? "="+std::to_string(rs.holeCount) : plan.stacking ? "+"+std::to_string(rs.propagationCount) :
+            const auto tag = rs.finale ? "="+std::to_string(rs.holeCount) : rs.order > 0 ? "#"+std::to_string(rs.order) : plan.stacking ? "+"+std::to_string(rs.propagationCount) :
                 rs.tier == ExpRouter::Tier::Trash ? std::string("-") : std::string(ExpRouter::TierName(rs.tier));
             dl->AddRectFilled({p.x+3*u,cy-10*u},{p.x+25*u,cy+10*u},(tier & ~IM_COL32_A_MASK) | IM_COL32(0,0,0,36),4*u);
             Label(dl,p.x+14*u-Width(tag)*.5f,cy,tier,tag);

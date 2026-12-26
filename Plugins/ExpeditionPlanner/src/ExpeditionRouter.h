@@ -106,6 +106,8 @@ struct RuneshapeInfo {
     bool        isValuable    = false;
     bool        inRoute       = false;
     bool        finale        = false; // last stop of the RuneFinale preset
+    int         order         = 0;     // position in the RuneFinale chain, from 1
+    float       rarityBonus   = 0.0f;  // % monster rarity from remnants completed before it
     int         anchorRuneIdx = -1;
     int         hostBestIndex = -1;
     std::vector<int> hostRunes;
@@ -155,6 +157,8 @@ struct EffectiveParams {
     float pctCharges   = 0.0f;
     float pctStep      = 0.0f;
     float pctRadius    = 0.0f;
+    float rarityPerRemnant = 0.0f; // % monster rarity added by each completed remnant
+    bool  runesPass    = true;
 };
 
 struct PlacedBomb {
@@ -272,7 +276,11 @@ inline void ApplyExpeditionMods(EffectiveParams& ep, const std::vector<AreaModIn
             continue;
         }
         if (!has("expedition") && !has("explosive")) continue;
-        if (has("only_one_explosive")) {
+        if (has("per_remnant_completed")) {
+            ep.rarityPerRemnant += value;
+        } else if (has("do_not_pass_runic_modifiers")) {
+            if (m.value != 0) ep.runesPass = false;
+        } else if (has("only_one_explosive")) {
             if (m.value != 0) limit(1);
         } else if (has("only_x_explosives")) {
             limit(m.value);
@@ -360,7 +368,9 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
         << " (mods: +charges=" << plan.effective.bonusCharges
         << " +" << plan.effective.pctCharges << "%"
         << " step+" << plan.effective.pctStep << "%"
-        << " rad+" << plan.effective.pctRadius << "%)\n";
+        << " rad+" << plan.effective.pctRadius << "%)"
+        << " RarityPerRemnant=" << plan.effective.rarityPerRemnant
+        << " RunesPass=" << (plan.effective.runesPass ? 1 : 0) << "\n";
     out << "MinTargetDiv=" << s.MinTargetRuneshapeDiv << "\n";
     out << "Weights: Karui=" << s.WeightKaruiChest
         << " RareCurr=" << s.WeightRareCurrency
@@ -389,6 +399,7 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
             << " valuable=" << (rs.isValuable ? 1 : 0)
             << " inRoute=" << (rs.inRoute ? 1 : 0)
             << " finale=" << (rs.finale ? 1 : 0)
+            << " order=" << rs.order << " rarity+" << rs.rarityBonus << "%"
             << " completed=" << (rs.completed ? 1 : 0)
             << " opulence=" << rs.opulence << " propagation=" << rs.propagationCount
             << " combo=" << rs.comboWeight << " slots=" << rs.holeCount
@@ -1320,6 +1331,8 @@ private:
     // Each mask keeps a small frontier of (rune set, bonus) and is memoized.
     class RuneAssigner {
     public:
+        static constexpr double kRemnant = 1e6;
+
         struct Entry {
             uint64_t runes = 0;
             double   bonus = 0.0;
@@ -1329,12 +1342,12 @@ private:
         RuneAssigner(const PlanResult& res, const std::vector<WeightedObj>& objs) : m_options(objs.size()) {
             for (size_t k = 0; k < objs.size(); ++k) {
                 const auto& rs = res.runeshapes[objs[k].runeshapeIdx];
-                const double base = 5.0 + (rs.forced ? 1e7 : 0.0);
+                const double base = kRemnant + (rs.forced ? 1e9 : 0.0);
                 auto& options = m_options[k];
                 for (int r = 0; r < static_cast<int>(rs.rewards.size()); ++r) {
                     const auto& rw = rs.rewards[r];
-                    const uint64_t runes = Parse(rw.propagatingRunes);
-                    const double bonus = base + (rw.propagatingHasRare ? 20.0f : 0.0f) +
+                    const uint64_t runes = res.effective.runesPass ? Parse(rw.propagatingRunes) : 0;
+                    const double bonus = base + 100.0 * std::clamp(rw.recipeSize, 0, 10) + (rw.propagatingHasRare ? 20.0f : 0.0f) +
                         0.05f * static_cast<float>(std::clamp(rw.comboWeight, 0, 200)) +
                         std::clamp(rw.totalDiv, 0.0f, 1.0f);
                     auto same = std::find_if(options.begin(), options.end(),
@@ -1343,7 +1356,7 @@ private:
                     else if (bonus > same->bonus) *same = {runes, bonus, r};
                 }
                 // Known to propagate, but the host has not resolved the rune.
-                if (options.empty()) options.push_back({0, base + (rs.propagationCount > 0 ? 50000.0 : 0.0), -1});
+                if (options.empty()) options.push_back({0, base + (res.effective.runesPass && rs.propagationCount > 0 ? 0.5 * kRemnant : 0.0), -1});
             }
             m_memo[0] = {Entry{}};
         }
@@ -1354,14 +1367,14 @@ private:
     private:
         struct Option { uint64_t runes; double bonus; int reward; };
 
-        // The number of different runes comes first. Tiers then decide which
-        // ones: one S+ outweighs every S, one S outweighs every A, and one A
-        // outweighs rarity and user weights. All tiers together stay below
-        // the value of one more rune.
+        // One more remnant (rarity and rare modifiers for everything after it)
+        // and one more different rune count the same and come first. Tiers then
+        // decide which runes: one S+ outweighs every S, one S every A, and one A
+        // outweighs recipe length, visiting order, rarity and user weights.
         double Value(const Entry& e) const {
-            return 100000.0 * std::popcount(e.runes) + ((e.runes & Mask(RuneTier::SPlus)) ? 40000.0 : 0.0) +
-                   12000.0 * std::popcount(e.runes & Mask(RuneTier::S)) +
-                   3000.0 * std::popcount(e.runes & Mask(RuneTier::A)) + e.bonus;
+            return 1e6 * std::popcount(e.runes) + ((e.runes & Mask(RuneTier::SPlus)) ? 4e5 : 0.0) +
+                   1.2e5 * std::popcount(e.runes & Mask(RuneTier::S)) +
+                   3e4 * std::popcount(e.runes & Mask(RuneTier::A)) + e.bonus;
         }
         uint64_t Mask(RuneTier tier) const { return m_tiers[static_cast<int>(tier)]; }
 
@@ -1418,6 +1431,8 @@ private:
 
     // RuneFinale preset. A remnant passes its rune only to later charges, so the
     // remnant with the most slots (the most waves) must be the last one hit.
+    // Every completed remnant also makes the later ones richer, so among equal
+    // chains the small remnants go first and the large ones late.
     // Search over whole chains: no charge but the last may touch the finale, and
     // every partial chain must keep enough charges to get there.
     template <class Navigate>
@@ -1449,6 +1464,18 @@ private:
             if (placedFinale < 0 || holes(k) > holes(placedFinale)) placedFinale = k;
         }
 
+        const int alreadyDone = static_cast<int>(std::count_if(res.runeshapes.begin(), res.runeshapes.end(),
+                                                               [](const auto& rs) { return rs.completed; }));
+        // Slots (waves) of the remnants hit now, scaled by how many came before.
+        // One blast sets off its remnants together: they do not enrich each other.
+        const double growth = res.effective.rarityPerRemnant > 0.0f ? res.effective.rarityPerRemnant / 100.0 : 0.5;
+        const auto lootOf = [&](uint64_t before, uint64_t hits) {
+            int slots = 0;
+            for (uint64_t fresh = hits & ~before; fresh; fresh &= fresh - 1) slots += holes(std::countr_zero(fresh));
+            return slots * (1.0 + growth * (std::popcount(before) + alreadyDone));
+        };
+        constexpr double kOrder = 8.0;
+
         // Once the largest remnant is under a charge, smaller ones must not follow it.
         std::vector<int> finales;
         for (int k = 0; k < count; ++k)
@@ -1457,9 +1484,9 @@ private:
         std::stable_sort(finales.begin(), finales.end(), [&](int a, int b) { return holes(a) > holes(b); });
 
         struct Node { Candidate at; int parent; };
-        struct State { Candidate at; uint64_t mask; int node; double rank; float goalDist; };
+        struct State { Candidate at; uint64_t mask; int node; double rank; float goalDist; double loot; };
         struct Result { int finale = -1; uint64_t mask = 0; double score = -1.0; std::vector<Candidate> steps; } best;
-        constexpr size_t kBeam = 224, kDirect = 32;
+        constexpr size_t kBeam = 1000, kDirect = 80;
 
         std::vector<std::vector<Candidate>> covering(count);
         std::vector<uint64_t> candidateHits;
@@ -1479,12 +1506,12 @@ private:
             // Fall back to fewer slots only when no larger remnant can be reached.
             if (best.finale >= 0 && holes(goal) < holes(best.finale)) break;
             std::vector<Node> nodes;
-            std::vector<State> beam{{start, placedMask, -1, 0.0, 0.0f}};
+            std::vector<State> beam{{start, placedMask, -1, 0.0, 0.0f, 0.0}};
 
             for (int depth = 0; depth < budget && !beam.empty(); ++depth) {
                 const int left = budget - depth - 1;
                 std::vector<State> next;
-                std::unordered_map<uint64_t, std::unordered_set<uint64_t>> seen;
+                std::unordered_map<uint64_t, std::unordered_map<uint64_t, size_t>> seen;
 
                 for (const auto& st : beam) {
                     if (stop.stop_requested()) return {};
@@ -1493,7 +1520,7 @@ private:
                         return d >= 4.0f && d <= maxStep;
                     };
                     const auto finish = [&](const Candidate& c) {
-                        const double score = assigner.Score(st.mask);
+                        const double score = assigner.Score(st.mask) + kOrder * (st.loot + lootOf(st.mask, hitMask(c.x, c.y)));
                         const size_t length = static_cast<size_t>(depth) + 1;
                         if (score < best.score || (score == best.score && length >= best.steps.size())) return;
                         best = {goal, st.mask, score, {c}};
@@ -1505,7 +1532,10 @@ private:
                         const uint64_t mask = st.mask | hits;
                         const uint64_t cell = (static_cast<uint64_t>(static_cast<uint32_t>(std::lround(c.x / 8.0f))) << 32) |
                                               static_cast<uint32_t>(std::lround(c.y / 8.0f));
-                        if (!seen[mask].insert(cell).second) return;
+                        // Same remnants, same place: keep whichever order pays more.
+                        const double loot = st.loot + lootOf(st.mask, hits);
+                        const auto [slot, fresh] = seen[mask].try_emplace(cell, next.size());
+                        if (!fresh && next[slot->second].loot >= loot) return;
                         // Rank by what is carried now plus the best next pickup
                         // that still leaves enough charges for the finale.
                         const double carried = assigner.Score(mask);
@@ -1519,8 +1549,10 @@ private:
                         }
                         const float goalDist = Dist2D(c.x, c.y, objs[goal].x, objs[goal].y);
                         nodes.push_back({c, st.node});
-                        next.push_back({c, mask, static_cast<int>(nodes.size()) - 1,
-                                        carried + 0.5 * promise - goalDist, goalDist});
+                        const State state{c, mask, static_cast<int>(nodes.size()) - 1,
+                                          carried + kOrder * loot + 0.5 * promise - goalDist, goalDist, loot};
+                        if (fresh) next.push_back(state);
+                        else next[slot->second] = state;
                     };
 
                     if (stepsTo(st.at.x, st.at.y, goal) <= 1) {
@@ -1580,6 +1612,21 @@ private:
             return a.comboWeight > b.comboWeight;
         });
         ApplyFrontRecipe(last);
+        // Number the remnants in the order the chain sets them off.
+        int done = alreadyDone, position = 0;
+        const auto number = [&](float x, float y) {
+            int hit = 0;
+            for (uint64_t hits = hitMask(x, y); hits; hits &= hits - 1) {
+                auto& rs = res.runeshapes[objs[std::countr_zero(hits)].runeshapeIdx];
+                if (rs.order) continue;
+                rs.order = ++position;
+                rs.rarityBonus = res.effective.rarityPerRemnant * done;
+                ++hit;
+            }
+            done += hit;
+        };
+        for (const auto& pb : res.placedBombs) number(pb.gridX, pb.gridY);
+        for (const auto& step : best.steps) number(step.x, step.y);
         res.finaleHoles = last.holeCount;
         res.inheritedRunes = std::popcount(chosen.runes);
         res.totalRouteDiv = 0.0f;
