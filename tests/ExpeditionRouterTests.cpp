@@ -408,6 +408,37 @@ static void ExpeditionMods() {
     CHECK(is(apply(5, {{"map_expedition_fuse_burn_time_+%", 50}, {"map_monster_damage_+%", 50}}), 5, 100, 40));
 }
 
+static std::vector<std::pair<const char*, int>> hostMods;
+
+// The host may resolve modifiers after the first plan; the route must follow.
+static void LateExpeditionMods() {
+    Fixture f;
+    HostAbi host{};
+    host.size_bytes = sizeof(host);
+    host.enumerate_area_mods_ex = [](PsdkAreaModExVisitorFn cb, void* data) {
+        for (const auto& [id, value] : hostMods) {
+            AreaModAbi m{};
+            m.value = value;
+            m.stat_id = id;
+            cb(&m, data);
+        }
+    };
+    hostMods.clear();
+    f.ctx.Game.Init(nullptr, &host);
+    f.Station(10, 640, 500, 9, 0);
+    f.Reward(10, "End", 500, "Soul");
+    CHECK(f.Run().effective.maxCharges == 5);
+    hostMods = {{"atlas_keystone_extreme_archaeology", 1}};
+    std::this_thread::sleep_for(milliseconds(1100));
+    const auto& p = f.Run();
+    CHECK(p.effective.maxCharges == 1 && p.effective.maxStep == 215.0f && p.effective.blastR == 87.5f);
+    const auto version = f.analyzer.PlanVersion();
+    std::this_thread::sleep_for(milliseconds(1100));
+    f.Run();
+    CHECK(f.analyzer.PlanVersion() == version); // Unchanged modifiers do not re-plan.
+    hostMods.clear();
+}
+
 static void RuneFinaleSingleCharge() {
     Fixture f;
     f.settings.ActivePreset = RoutePreset::RuneFinale;
@@ -487,6 +518,7 @@ int main() {
         RuneFinalePriority();
         RuneFinaleRecipeValue();
         ExpeditionMods();
+        LateExpeditionMods();
         RuneFinaleSingleCharge();
         std::cout << "All router tests passed.\n";
     } catch (const std::exception& e) {

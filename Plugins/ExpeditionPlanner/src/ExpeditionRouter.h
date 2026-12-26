@@ -555,6 +555,8 @@ public:
 
     void ResetArea(uint64_t areaCounter) {
         m_areaCounter = areaCounter;
+        m_nextModCheck = {};
+        m_areaModValues.clear();
         m_detonatorFound = false;
         m_bossFound      = false;
         m_detX = m_detY = m_detZ = 0.0f;
@@ -938,7 +940,20 @@ public:
             });
         const auto ninjaRevision = ninja.Revision();
         const auto hostRevision = ctx->Prices.GetRevision();
-        if (entityChanged || switched || forceRecompute || m_dirty || bombsChanged || stationsChanged ||
+        // The host can resolve map modifiers after the first plan. Ranges depend
+        // on them, so look again once a second.
+        bool modsChanged = false;
+        if (canPlan && settings.AutoApplyMapMods) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= m_nextModCheck) {
+                m_nextModCheck = now + std::chrono::seconds(1);
+                std::vector<std::pair<std::string, int>> mods;
+                for (const auto& m : ctx->Game.GetAreaMods()) mods.emplace_back(m.statId, m.value);
+                modsChanged = mods != m_areaModValues;
+                m_areaModValues = std::move(mods);
+            }
+        }
+        if (entityChanged || switched || forceRecompute || m_dirty || modsChanged || bombsChanged || stationsChanged ||
             canPlan != m_lastPlan.canPlan || finished != m_finished || diagnostics != m_diagnostics ||
             ninjaRevision != m_ninjaRevision || hostRevision != m_hostRevision ||
             walkGrid.data != m_gridData || m_bossFound != m_lastPlan.hasBoss) {
@@ -1026,6 +1041,8 @@ private:
     uint64_t m_ninjaRevision = 0, m_hostRevision = 0;
     bool m_finished = false;
     bool m_diagnostics = false;
+    std::chrono::steady_clock::time_point m_nextModCheck{};
+    std::vector<std::pair<std::string, int>> m_areaModValues;
     bool       m_dirty = true;
     uint64_t   m_planVersion = 0;
     PlanResult m_lastPlan;
