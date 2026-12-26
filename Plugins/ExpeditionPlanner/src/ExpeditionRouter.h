@@ -251,6 +251,51 @@ inline bool HasOpulence(std::string_view runes) {
     return names.find("opulence") != std::string::npos || names.find("opulent") != std::string::npos;
 }
 
+// Apply the area's modifiers to the charge count, placement range and blast radius.
+// Ids are those of the host's map-mod table. The keystone is a single stat whose
+// id names none of the three things it changes.
+inline void ApplyExpeditionMods(EffectiveParams& ep, const std::vector<AreaModInfo>& mods) {
+    float pctArea = 0.0f;
+    int   onlyCharges = 0; // "have only N Explosives" overrides every other bonus
+    const auto limit = [&](int n) {
+        if (n > 0) onlyCharges = onlyCharges ? (std::min)(onlyCharges, n) : n;
+    };
+    for (const auto& m : mods) {
+        const std::string id = ToAsciiLower(m.statId);
+        const auto has = [&](std::string_view part) { return id.find(part) != std::string::npos; };
+        const float value = static_cast<float>(m.value);
+        if (has("extreme_archaeology")) {
+            if (m.value == 0) continue;
+            limit(1);
+            ep.pctRadius += 150.0f;
+            ep.pctStep += 100.0f;
+            continue;
+        }
+        if (!has("expedition") && !has("explosive")) continue;
+        if (has("only_one_explosive")) {
+            if (m.value != 0) limit(1);
+        } else if (has("only_x_explosives")) {
+            limit(m.value);
+        } else if (has("explosion_area_of_effect")) {
+            pctArea += value;
+        } else if (has("radius")) {
+            ep.pctRadius += value;
+        } else if (has("placement") || has("range") || has("distance")) {
+            ep.pctStep += value;
+        } else if (has("explosive") && (has("count") || has("number") || has("extra") || has("+"))) {
+            if (has("+%") || has("pct")) ep.pctCharges += value;
+            else ep.bonusCharges += m.value;
+        }
+    }
+    // More area grows the radius by its square root.
+    ep.blastR *= (std::max)(0.25f, 1.0f + ep.pctRadius / 100.0f) *
+                 std::sqrt((std::max)(0.0625f, 1.0f + pctArea / 100.0f));
+    ep.maxStep *= (std::max)(0.25f, 1.0f + ep.pctStep / 100.0f);
+    const float scaled = static_cast<float>(ep.maxCharges) * (1.0f + ep.pctCharges / 100.0f);
+    ep.maxCharges = std::clamp(static_cast<int>(std::round(scaled)) + ep.bonusCharges, 1, 30);
+    if (onlyCharges) ep.maxCharges = (std::min)(onlyCharges, 30);
+}
+
 enum class RuneTier : int { B = 0, A = 1, S = 2, SPlus = 3 };
 
 // Priority of a propagating rune in the RuneFinale preset. Edit the lists to retune.
@@ -1038,39 +1083,9 @@ private:
                 am.value  = m.value;
                 am.text   = m.text;
                 outMods.push_back(am);
-
-                if (!s.AutoApplyMapMods) continue;
-                const std::string id = ToAsciiLower(m.statId);
-                if (id.find("expedition") == std::string::npos &&
-                    id.find("explosive") == std::string::npos) {
-                    continue;
-                }
-                if (id.find("radius") != std::string::npos) {
-                    ep.pctRadius += static_cast<float>(m.value);
-                } else if (id.find("placement") != std::string::npos ||
-                           id.find("range") != std::string::npos ||
-                           id.find("distance") != std::string::npos) {
-                    ep.pctStep += static_cast<float>(m.value);
-                } else if (id.find("explosive") != std::string::npos &&
-                           (id.find("count") != std::string::npos ||
-                            id.find("number") != std::string::npos ||
-                            id.find("extra") != std::string::npos ||
-                            id.find("+") != std::string::npos)) {
-                    if (id.find("+%") != std::string::npos || id.find("pct") != std::string::npos) {
-                        ep.pctCharges += static_cast<float>(m.value);
-                    } else {
-                        ep.bonusCharges += m.value;
-                    }
-                }
             }
         }
-
-        if (s.AutoApplyMapMods) {
-            ep.blastR *= (std::max)(0.25f, 1.0f + ep.pctRadius / 100.0f);
-            ep.maxStep *= (std::max)(0.25f, 1.0f + ep.pctStep / 100.0f);
-            const float scaled = static_cast<float>(ep.maxCharges) * (1.0f + ep.pctCharges / 100.0f);
-            ep.maxCharges = std::clamp(static_cast<int>(std::round(scaled)) + ep.bonusCharges, 1, 30);
-        }
+        if (s.AutoApplyMapMods) ApplyExpeditionMods(ep, outMods);
         return ep;
     }
 
@@ -1436,6 +1451,12 @@ private:
             candidateHits.push_back(hitMask(c.x, c.y));
             for (int k = 0; k < count; ++k) if (candidateHits.back() & bit(k)) covering[k].push_back(c);
         }
+        // Prefer a last charge that also catches other remnants. This matters
+        // with a large blast, above all when there is only one charge.
+        for (auto& options : covering)
+            std::stable_sort(options.begin(), options.end(), [&](const auto& a, const auto& b) {
+                return std::popcount(hitMask(a.x, a.y)) > std::popcount(hitMask(b.x, b.y));
+            });
 
         for (const int goal : finales) {
             // Fall back to fewer slots only when no larger remnant can be reached.

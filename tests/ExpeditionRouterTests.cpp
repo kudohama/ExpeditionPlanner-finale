@@ -377,6 +377,53 @@ static void RuneFinaleBudgetAndReplan() {
     CHECK(Info(p, 12).inRoute && Info(p, 11).inRoute && !Info(p, 13).inRoute && p.finaleHoles == 8);
 }
 
+static void ExpeditionMods() {
+    const auto apply = [](int charges, std::vector<std::pair<const char*, int>> stats) {
+        EffectiveParams ep;
+        ep.maxCharges = charges;
+        ep.maxStep = 100.0f;
+        ep.blastR = 40.0f;
+        std::vector<AreaModInfo> mods;
+        for (const auto& [id, value] : stats) {
+            AreaModInfo m;
+            m.statId = id;
+            m.value = value;
+            mods.push_back(m);
+        }
+        ApplyExpeditionMods(ep, mods);
+        return ep;
+    };
+    const auto is = [](const EffectiveParams& ep, int charges, float step, float radius) {
+        return ep.maxCharges == charges && std::abs(ep.maxStep - step) < 0.01f && std::abs(ep.blastR - radius) < 0.01f;
+    };
+    CHECK(is(apply(5, {}), 5, 100, 40));
+    CHECK(is(apply(5, {{"map_expedition_explosion_radius_+%", 25}}), 5, 100, 50));
+    CHECK(is(apply(5, {{"map_expedition_explosion_area_of_effect_+%", 44}}), 5, 100, 48));
+    CHECK(is(apply(5, {{"map_expedition_maximum_placement_distance_+%", 30}}), 5, 130, 40));
+    CHECK(is(apply(5, {{"map_expedition_maximum_placement_distance_+%", -20}}), 5, 80, 40));
+    CHECK(is(apply(10, {{"map_expedition_explosives_+%", 20}, {"map_expedition_explosives_+", 2}}), 14, 100, 40));
+    CHECK(is(apply(5, {{"atlas_keystone_extreme_archaeology", 1}}), 1, 200, 100));
+    CHECK(is(apply(5, {{"map_expedition_explosives_+", 3}, {"map_expedition_only_one_explosive", 1}}), 1, 100, 40));
+    CHECK(is(apply(15, {{"map_expedition_logbook_only_X_explosives", 4}}), 4, 100, 40));
+    CHECK(is(apply(5, {{"map_expedition_fuse_burn_time_+%", 50}, {"map_monster_damage_+%", 50}}), 5, 100, 40));
+}
+
+static void RuneFinaleSingleCharge() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    f.settings.AutoCalcParams = false;
+    f.settings.NormalProfile = {1, 215.0f, 87.5f};
+    f.Station(10, 640, 500, 9, 0);
+    f.Reward(10, "End", 1, "Soul");
+    f.Station(11, 700, 600, 3, 0);
+    f.Reward(11, "Side A", 1, "Power");
+    f.Station(12, 580, 590, 3, 0);
+    f.Reward(12, "Side B", 1, "Cold");
+    const auto& p = f.Run();
+    CHECK(p.route.size() == 1 && Info(p, 10).finale);
+    CHECK(Info(p, 10).inRoute && Info(p, 11).inRoute && Info(p, 12).inRoute);
+}
+
 static void RuneFinaleRecipeValue() {
     Fixture f;
     f.settings.ActivePreset = RoutePreset::RuneFinale;
@@ -439,6 +486,8 @@ int main() {
         RuneFinaleBudgetAndReplan();
         RuneFinalePriority();
         RuneFinaleRecipeValue();
+        ExpeditionMods();
+        RuneFinaleSingleCharge();
         std::cout << "All router tests passed.\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
