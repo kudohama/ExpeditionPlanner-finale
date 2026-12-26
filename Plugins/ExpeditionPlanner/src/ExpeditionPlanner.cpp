@@ -692,7 +692,12 @@ private:
     std::vector<RowItem> m_panelRows;
     std::vector<PlannerUi::PanelCombo> m_sortedCombos;
     int m_bestRow = -1;
-    std::string m_bestBadge = "BEST";
+    std::vector<std::pair<std::string, int>> m_panelRewards;
+    std::unordered_map<int, std::string> m_rowBadges; // row -> RuneFinale advice
+    std::string RowBadge(int row) const {
+        const auto it = m_rowBadges.find(row);
+        return it == m_rowBadges.end() ? "BEST" : it->second;
+    }
     uintptr_t m_panelList = 0;
     bool  m_hasPanelClip = false;
     float m_panelClipX0 = 0.0f, m_panelClipY0 = 0.0f, m_panelClipX1 = 0.0f, m_panelClipY1 = 0.0f;
@@ -736,7 +741,8 @@ private:
             plan.runeshapes.begin(), plan.runeshapes.end(),
             [](const auto& rs) { return !rs.completed && !rs.ignored && !rs.rewards.empty(); });
         const ExpRouter::PricedReward* bestRecipe = nullptr;
-        std::vector<std::pair<std::string, int>> panelRewards;
+        auto& panelRewards = m_panelRewards;
+        panelRewards.clear();
         int bestPriceRow = -1;
         float bestDiv = 0.0f;
         float bestChaos = 0.0f;
@@ -753,7 +759,12 @@ private:
             const std::string text = ctx()->Ui.GetStringId(lbl);
             int qty = 0;
             std::string name;
-            if (!NinjaRuneshape::ParseReward(text, m_rsTitles, m_rsTemplates, qty, name)) continue;
+            if (!NinjaRuneshape::ParseReward(text, m_rsTitles, m_rsTemplates, qty, name)) {
+                // Skill rewards have no price, but RuneFinale can still recommend one.
+                if (!plan.finaleMode || text.rfind("Skill:", 0) != 0) continue;
+                qty = 1;
+                name = text;
+            }
 
             float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
             if (!ctx()->Ui.ComputeScreenRect(row, rx, ry, rw, rh) || rw <= 10.0f || rh <= 5.0f) continue;
@@ -799,20 +810,19 @@ private:
             rows.push_back(std::move(item));
         }
         if (!useStackingMatch) m_bestRow = bestPriceRow;
-        m_bestBadge = "BEST";
-        if (plan.finaleMode && useStackingMatch) {
-            // Finale recipes depend on the station, so mark a row only once the
-            // panel's station is recognised. A guessed badge would mislead.
-            const auto pick = ExpRouter::MatchPanelRecipe(plan, panelRewards);
-            m_bestRow = pick.row;
-            if (pick.row >= 0) {
+        m_rowBadges.clear();
+        if (plan.finaleMode) {
+            const auto picks = ExpRouter::MatchPanelRecipes(plan, panelRewards);
+            for (const auto& pick : picks) {
                 const auto& rs = plan.runeshapes[pick.station];
                 const auto& runes = rs.rewards.front().propagatingRunes;
-                m_bestBadge = "PICK";
-                if (rs.finale) m_bestBadge += " END";
-                else if (rs.order > 0) m_bestBadge += " #" + std::to_string(rs.order);
-                if (!rs.finale && !runes.empty()) m_bestBadge += "  " + runes;
+                auto& badge = m_rowBadges[pick.row];
+                badge += badge.empty() ? "PICK " : ", ";
+                badge += rs.finale ? "END" : "#" + std::to_string(rs.order);
+                if (!rs.finale && !runes.empty()) badge += " " + runes;
             }
+            if (!picks.empty()) m_bestRow = picks.front().row;
+            else if (useStackingMatch) m_bestRow = -1; // a guessed badge would mislead
         }
         m_sortedCombos.clear();
         if (rows.empty()) {
@@ -860,7 +870,7 @@ private:
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& r = rows[i];
             if (!inViewport(r)) continue;
-            const bool isBest = i == bestIdx;
+            const bool isBest = i == bestIdx || m_rowBadges.contains(i);
 
             if (isBest) {
                 // Soft emerald glow + crisp border + left accent bar on the winning row
@@ -954,7 +964,8 @@ private:
             }
 
             if (isBest) {
-                const char* bestBadge = m_bestBadge.c_str();
+                const std::string badgeText = RowBadge(i);
+                const char* bestBadge = badgeText.c_str();
                 const ImVec2 bsz = ImGui::CalcTextSize(bestBadge);
                 const float bw = bsz.x + 12.0f;
                 const float bh = lineH + 4.0f;
@@ -977,8 +988,8 @@ private:
                 priceStr = buf;
             }
             const std::string text = priceStr.empty()
-                ? (m_bestBadge + "  " + br.label)
-                : (m_bestBadge + "  " + br.label + "  (" + priceStr + ")");
+                ? (RowBadge(bestIdx) + "  " + br.label)
+                : (RowBadge(bestIdx) + "  " + br.label + "  (" + priceStr + ")");
             const ImVec2 tsz = ImGui::CalcTextSize(text.c_str());
             const float padX = 10.0f;
             const float padY = 5.0f;
@@ -1006,7 +1017,8 @@ private:
     }
 
     void WriteDebugLog(const ExpRouter::PlanResult& plan) {
-        const std::string text = ExpRouter::FormatDebugLog(plan, m_settings);
+        const std::string text = ExpRouter::FormatDebugLog(plan, m_settings) +
+                                 ExpRouter::FormatPanelLog(plan, m_panelRewards);
         const std::filesystem::path logPath = DirectoryPath() / "config" / "route_debug.log";
         std::error_code ec;
         std::filesystem::create_directories(logPath.parent_path(), ec);

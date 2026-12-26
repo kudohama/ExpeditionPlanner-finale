@@ -236,42 +236,86 @@ struct PanelPick {
     int station = -1; // index into PlanResult::runeshapes
 };
 
-// The game's recipe panel does not say which remnant it belongs to. Recognise
-// the remnant by the rewards listed, then find the row the plan recommends.
-// Returns no row when remnants with different advice fit equally well.
-inline PanelPick MatchPanelRecipe(const PlanResult& plan, const std::vector<std::pair<std::string, int>>& rows) {
-    PanelPick pick;
-    int bestHits = 0, bestExtra = 0;
-    bool ambiguous = false;
-    for (int i = 0; i < static_cast<int>(plan.runeshapes.size()); ++i) {
-        const auto& rs = plan.runeshapes[i];
-        if (rs.completed || rs.rewards.empty()) continue;
-        int hits = 0;
-        for (const auto& [name, count] : rows)
-            hits += std::any_of(rs.rewards.begin(), rs.rewards.end(),
-                                [&](const auto& rw) { return rw.name == name && rw.count == count; });
-        const int extra = std::abs(static_cast<int>(rs.rewards.size()) - static_cast<int>(rows.size()));
-        if (hits * 2 <= static_cast<int>(rows.size())) continue;
-        if (hits < bestHits || (hits == bestHits && extra > bestExtra)) continue;
-
-        const auto& want = rs.rewards.front();
-        int row = -1;
-        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
-            if (rows[r].first != want.name || rows[r].second != want.count) continue;
-            row = row < 0 ? r : -2; // the same reward twice: the runes tell them apart, the text cannot
+// One spelling for a reward. The host and the game panel differ in three ways:
+//   "Detonate Living" x1      vs  "Skill: Detonate Living"
+//   "Unique Belt" x1          vs  "[Rarity|Unique] Belt" x1
+//   "5x Random Currency" x1   vs  "Random Currency" x5
+inline std::pair<std::string, int> RewardKey(std::string_view raw, int count) {
+    std::string name;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const size_t close = raw[i] == '[' ? raw.find(']', i) : std::string_view::npos;
+        if (close == std::string_view::npos) {
+            name += static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i])));
+            continue;
         }
-        const bool tie = hits == bestHits && extra == bestExtra;
-        if (!tie) {
+        auto shown = raw.substr(i + 1, close - i - 1);
+        if (const auto bar = shown.rfind('|'); bar != std::string_view::npos) shown.remove_prefix(bar + 1);
+        for (const unsigned char ch : shown) name += static_cast<char>(std::tolower(ch));
+        i = close;
+    }
+    const auto trim = [&] {
+        name.erase(0, name.find_first_not_of(' '));
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+    };
+    trim();
+    if (name.starts_with("skill:")) {
+        name.erase(0, 6);
+        trim();
+    }
+    size_t digits = 0;
+    int inner = 0;
+    while (digits < name.size() && digits < 4 && name[digits] >= '0' && name[digits] <= '9')
+        inner = inner * 10 + (name[digits++] - '0');
+    if (digits && inner > 0 && name.compare(digits, 2, "x ") == 0) {
+        count *= inner;
+        name.erase(0, digits + 2);
+        trim();
+    }
+    return {name, count};
+}
+
+// The game's recipe panel does not say which remnant it belongs to. Recognise
+// it by the rewards listed. Remnants that share an anchor rune and size list the
+// same rewards, and the plan gives them different recipes on purpose, so every
+// remnant that fits equally well gets its own pick. Remnants still to be set off
+// come first; one already completed is used only when nothing else fits.
+inline std::vector<PanelPick> MatchPanelRecipes(const PlanResult& plan,
+                                                const std::vector<std::pair<std::string, int>>& panelRows) {
+    std::vector<PanelPick> picks;
+    std::vector<std::pair<std::string, int>> rows;
+    for (const auto& [name, count] : panelRows) rows.push_back(RewardKey(name, count));
+    for (const bool completed : {false, true}) {
+        int bestHits = 0, bestExtra = 0;
+        for (int i = 0; i < static_cast<int>(plan.runeshapes.size()); ++i) {
+            const auto& rs = plan.runeshapes[i];
+            // Without an order the station is not on the route: no advice to give.
+            if (rs.completed != completed || rs.rewards.empty() || rs.order <= 0) continue;
+            int hits = 0;
+            for (const auto& [name, count] : rows)
+                hits += std::any_of(rs.rewards.begin(), rs.rewards.end(),
+                                    [&](const auto& rw) { return RewardKey(rw.name, rw.count) == std::pair(name, count); });
+            const int extra = std::abs(static_cast<int>(rs.rewards.size()) - static_cast<int>(rows.size()));
+            // Either side can hold rows the other lacks (a scrolled list, a recipe the host does not know).
+            if (hits * 2 <= static_cast<int>((std::min)(rows.size(), rs.rewards.size()))) continue;
+            if (hits < bestHits || (hits == bestHits && extra > bestExtra)) continue;
+            if (hits != bestHits || extra != bestExtra) picks.clear();
             bestHits = hits;
             bestExtra = extra;
-            ambiguous = false;
-            pick = {row, i};
-        } else if (row != pick.row) {
-            ambiguous = true;
+
+            const auto want = RewardKey(rs.rewards.front().name, rs.rewards.front().count);
+            int row = -1;
+            for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+                if (rows[r] != want) continue;
+                row = row == -1 ? r : -2; // listed twice: only the runes differ, which the text does not show
+            }
+            if (row >= 0) picks.push_back({row, i});
         }
+        if (!picks.empty()) break;
     }
-    if (ambiguous || pick.row < 0) return {};
-    return pick;
+    std::sort(picks.begin(), picks.end(), [&](const auto& a, const auto& b) {
+        return plan.runeshapes[a.station].order < plan.runeshapes[b.station].order;
+    });
+    return picks;
 }
 
 inline std::string ToAsciiLower(std::string_view src) {
@@ -296,6 +340,28 @@ inline std::string WideToAsciiLower(const std::wstring& w) {
 inline bool HasOpulence(std::string_view runes) {
     const auto names = ToAsciiLower(runes);
     return names.find("opulence") != std::string::npos || names.find("opulent") != std::string::npos;
+}
+
+// What the open panel showed and how each remnant compared, for the debug log.
+inline std::string FormatPanelLog(const PlanResult& plan, const std::vector<std::pair<std::string, int>>& rows) {
+    std::ostringstream out;
+    out << "\n-- Open recipe panel (" << rows.size() << " rows) --\n";
+    for (const auto& [name, count] : rows) out << "  " << count << "x " << name << "\n";
+    if (rows.empty()) return out.str();
+    for (const auto& rs : plan.runeshapes) {
+        int hits = 0;
+        for (const auto& [name, count] : rows)
+            hits += std::any_of(rs.rewards.begin(), rs.rewards.end(), [&](const auto& rw) {
+                return RewardKey(rw.name, rw.count) == RewardKey(name, count);
+            });
+        out << "  id=" << rs.entityId << " order=" << rs.order << " completed=" << (rs.completed ? 1 : 0)
+            << " hits=" << hits << "/" << rs.rewards.size();
+        if (!rs.rewards.empty()) out << " advice=" << rs.rewards.front().count << "x " << rs.rewards.front().name;
+        out << "\n";
+    }
+    for (const auto& pick : MatchPanelRecipes(plan, rows))
+        out << "  PICK row " << pick.row + 1 << " for #" << plan.runeshapes[pick.station].order << "\n";
+    return out.str();
 }
 
 // Apply the area's modifiers to the charge count, placement range and blast radius.
@@ -608,6 +674,7 @@ public:
     std::unordered_map<uint64_t, int> ManualOverrides;
 
     void ResetArea(uint64_t areaCounter) {
+        m_advice.clear();
         m_areaCounter = areaCounter;
         m_nextModCheck = {};
         m_areaModValues.clear();
@@ -1020,6 +1087,7 @@ public:
             m_gridData = walkGrid.data;
             CancelRoute();
             RebuildPlan(snap, ctx, m_lastRuneshapes, liveBombs, ninja, settings, walkGrid, canPlan);
+            RestoreAdvice();
             m_dirty = false;
             ++m_planVersion;
         }
@@ -1043,6 +1111,7 @@ public:
                 result.indicator = m_indicator;
                 result.indicatorFail = m_indicatorFail;
                 m_lastPlan = std::move(result);
+                RememberAdvice();
                 ++m_planVersion;
             }
         }
@@ -1095,6 +1164,14 @@ private:
     uint64_t m_ninjaRevision = 0, m_hostRevision = 0;
     bool m_finished = false;
     bool m_diagnostics = false;
+    struct Advice {
+        int recipe = -1; // PricedReward::sourceIndex
+        int order = 0;
+        bool finale = false;
+        float rarityBonus = 0.0f;
+    };
+    std::unordered_map<uint64_t, Advice> m_advice;
+    int m_adviceHoles = 0, m_adviceRunes = 0;
     std::chrono::steady_clock::time_point m_nextModCheck{};
     std::vector<std::pair<std::string, int>> m_areaModValues;
     bool       m_dirty = true;
@@ -1179,6 +1256,44 @@ private:
         }
         if (info.runeIds.empty() && info.anchorRuneIdx >= 0)
             info.runeIds.push_back(info.anchorRuneIdx);
+    }
+
+    // Runes are still being chosen after the chain is detonated, when no route is
+    // searched any more. Keep the finale plan's advice so it does not vanish.
+    void RememberAdvice() {
+        if (!m_lastPlan.finaleMode) {
+            m_advice.clear();
+            return;
+        }
+        for (const auto& rs : m_lastPlan.runeshapes) {
+            if (rs.order > 0 && !rs.rewards.empty())
+                m_advice[rs.entityId] = {rs.rewards.front().sourceIndex, rs.order, rs.finale, rs.rarityBonus};
+            else if (!rs.completed)
+                m_advice.erase(rs.entityId); // the new route leaves it out
+        }
+        m_adviceHoles = m_lastPlan.finaleHoles;
+        m_adviceRunes = m_lastPlan.inheritedRunes;
+        RestoreAdvice(); // completed remnants are not part of the new search
+    }
+
+    void RestoreAdvice() {
+        if (!m_lastPlan.finaleMode || m_advice.empty()) return;
+        for (auto& rs : m_lastPlan.runeshapes) {
+            const auto it = m_advice.find(rs.entityId);
+            if (it == m_advice.end() || rs.order > 0 || rs.ignored) continue;
+            const auto rw = std::find_if(rs.rewards.begin(), rs.rewards.end(),
+                                         [&](const auto& r) { return r.sourceIndex == it->second.recipe; });
+            if (rw == rs.rewards.end()) continue;
+            std::rotate(rs.rewards.begin(), rw, rw + 1);
+            ApplyFrontRecipe(rs);
+            rs.order = it->second.order;
+            rs.finale = it->second.finale;
+            rs.rarityBonus = it->second.rarityBonus;
+        }
+        if (!m_lastPlan.finaleHoles) {
+            m_lastPlan.finaleHoles = m_adviceHoles;
+            m_lastPlan.inheritedRunes = m_adviceRunes;
+        }
     }
 
     void RebuildPlan(const PluginSDK::Snapshot& snap,
@@ -1656,7 +1771,7 @@ private:
         });
         ApplyFrontRecipe(last);
         // Number the remnants in the order the chain sets them off.
-        int done = alreadyDone, position = 0;
+        int done = alreadyDone, position = alreadyDone;
         const auto number = [&](float x, float y) {
             int hit = 0;
             for (uint64_t hits = hitMask(x, y); hits; hits &= hits - 1) {

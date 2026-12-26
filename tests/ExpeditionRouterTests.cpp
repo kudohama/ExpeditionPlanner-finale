@@ -2,6 +2,7 @@
 // cl /std:c++20 /utf-8 /EHsc /O2 /MD tests\ExpeditionRouterTests.cpp /Fe:x64\RouterTests.exe /Fo:x64\RouterTests.obj
 #define NOMINMAX
 #include "../Plugins/ExpeditionPlanner/src/ExpeditionRouter.h"
+#include <map>
 #include <iostream>
 #include <stdexcept>
 
@@ -482,8 +483,9 @@ static void RuneFinaleRarityOrder() {
 }
 
 static void PanelRecipe() {
-    const auto station = [](std::vector<std::pair<const char*, int>> rewards) {
+    const auto station = [](int order, std::vector<std::pair<const char*, int>> rewards) {
         RuneshapeInfo rs;
+        rs.order = order;
         for (const auto& [name, count] : rewards) {
             PricedReward rw;
             rw.name = name;
@@ -492,27 +494,110 @@ static void PanelRecipe() {
         }
         return rs;
     };
+    const auto rowsOf = [](const PlanResult& p, const std::vector<std::pair<std::string, int>>& rows) {
+        std::vector<int> out;
+        for (const auto& pick : MatchPanelRecipes(p, rows)) out.push_back(pick.row);
+        return out;
+    };
     using Rows = std::vector<std::pair<std::string, int>>;
+    using Ints = std::vector<int>;
     PlanResult p; // rewards.front() is each station's recommendation
-    p.runeshapes = {station({{"Masterwork Rune", 1}, {"Perfect Orb of Transmutation", 1}, {"Perfect Orb of Augmentation", 1}}),
-                    station({{"Regal Orb", 3}, {"Perfect Orb of Transmutation", 1}}),
-                    station({{"Regal Orb", 1}, {"Chaos Orb", 1}})};
+    p.runeshapes = {station(2, {{"Masterwork Rune", 1}, {"Perfect Orb of Transmutation", 1}, {"Perfect Orb of Augmentation", 1}}),
+                    station(1, {{"Regal Orb", 3}, {"Perfect Orb of Transmutation", 1}}),
+                    station(0, {{"Chaos Orb", 1}, {"Regal Orb", 1}})};
     const Rows screenshot = {{"Perfect Orb of Transmutation", 1}, {"Perfect Orb of Augmentation", 1}, {"Masterwork Rune", 1}};
-    auto pick = MatchPanelRecipe(p, screenshot);
-    CHECK(pick.row == 2 && pick.station == 0);
-    pick = MatchPanelRecipe(p, {{"Perfect Orb of Transmutation", 1}, {"Regal Orb", 3}});
-    CHECK(pick.row == 1 && pick.station == 1);
-    CHECK(MatchPanelRecipe(p, {{"Mirror of Kalandra", 1}}).row == -1);
-    CHECK(MatchPanelRecipe(p, {}).row == -1);
-    // Two remnants with the same list: fine if the advice agrees, silent if not.
-    p.runeshapes.push_back(p.runeshapes[0]);
-    CHECK(MatchPanelRecipe(p, screenshot).row == 2);
-    std::swap(p.runeshapes[3].rewards[0], p.runeshapes[3].rewards[1]);
-    CHECK(MatchPanelRecipe(p, screenshot).row == -1);
-    p.runeshapes[3].completed = true;
-    CHECK(MatchPanelRecipe(p, screenshot).row == 2);
-    // One reward listed twice with different runes cannot be told apart.
-    CHECK(MatchPanelRecipe(p, {{"Regal Orb", 3}, {"Regal Orb", 3}}).row == -1);
+    CHECK(rowsOf(p, screenshot) == Ints{2});
+    CHECK((rowsOf(p, {{"Perfect Orb of Transmutation", 1}, {"Regal Orb", 3}}) == Ints{1}));
+    CHECK(rowsOf(p, {{"Mirror of Kalandra", 1}}).empty() && rowsOf(p, {}).empty());
+    CHECK((rowsOf(p, {{"Chaos Orb", 1}, {"Regal Orb", 1}}).empty())); // not on the route
+    CHECK((rowsOf(p, {{"Regal Orb", 3}, {"Regal Orb", 3}}).empty()));
+
+    // Four Rebirth remnants from a real map: three-slot ones share one list, the
+    // four-slot one adds two rows. Each gets a different recipe.
+    const Rows three = {{"Orb of Alchemy", 1}, {"Expansive Alloy", 1}, {"Protective Alloy", 1}, {"Adaptive Alloy", 1}, {"Runic Alloy", 2}};
+    Rows four = {{"Swift Alloy", 1}, {"Cyclonic Alloy", 1}};
+    four.insert(four.end(), three.begin(), three.end());
+    p.runeshapes = {station(3, {{"Protective Alloy", 1}, {"Orb of Alchemy", 1}, {"Expansive Alloy", 1}, {"Adaptive Alloy", 1}, {"Runic Alloy", 2}}),
+                    station(1, {{"Runic Alloy", 2}, {"Orb of Alchemy", 1}, {"Expansive Alloy", 1}, {"Protective Alloy", 1}, {"Adaptive Alloy", 1}}),
+                    station(4, {{"Cyclonic Alloy", 1}, {"Swift Alloy", 1}, {"Orb of Alchemy", 1}, {"Expansive Alloy", 1}, {"Protective Alloy", 1}, {"Adaptive Alloy", 1}, {"Runic Alloy", 2}})};
+    CHECK(rowsOf(p, four) == Ints{1});
+    CHECK((rowsOf(p, three) == Ints{4, 2})); // #1 then #3
+    // Completed remnants count only when no other fits.
+    p.runeshapes[1].completed = true;
+    CHECK(rowsOf(p, three) == Ints{2});
+    p.runeshapes[0].completed = p.runeshapes[2].completed = true;
+    CHECK(rowsOf(p, four) == Ints{1});
+}
+
+static void PanelNames() {
+    using Key = std::pair<std::string, int>;
+    CHECK((RewardKey("Skill: Detonate Living", 1) == RewardKey("Detonate Living", 1)));
+    CHECK((RewardKey("[Rarity|Unique] Belt", 1) == RewardKey("Unique Belt", 1)));
+    CHECK((RewardKey("5x Random Currency", 1) == RewardKey("Random Currency", 5)));
+    CHECK((RewardKey(" Orb of Alchemy ", 3) == Key{"orb of alchemy", 3}));
+    CHECK((RewardKey("Orb of Alchemy", 1) != RewardKey("Orb of Alchemy", 3)));
+    CHECK((RewardKey("[broken", 1) == Key{"[broken", 1}) && (RewardKey("", 1) == Key{"", 1}));
+
+    PlanResult p;
+    p.runeshapes.resize(1);
+    p.runeshapes[0].order = 3;
+    for (const auto name : {"Detonate Living", "Unique Belt", "5x Random Currency"}) {
+        PricedReward rw;
+        rw.name = name;
+        rw.count = 1;
+        p.runeshapes[0].rewards.push_back(rw);
+    }
+    const std::vector<Key> rows = {{"Random Currency", 5}, {"[Rarity|Unique] Belt", 1}, {"Skill: Detonate Living", 1}};
+    for (int want : {2, 1, 0}) {
+        const auto picks = MatchPanelRecipes(p, rows);
+        CHECK(picks.size() == 1 && picks[0].row == want);
+        std::rotate(p.runeshapes[0].rewards.begin(), p.runeshapes[0].rewards.begin() + 1, p.runeshapes[0].rewards.end());
+    }
+    CHECK(FormatPanelLog(p, rows).find("PICK row 3 for #3") != std::string::npos);
+}
+
+static void AdviceSurvivesDetonation() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    // Same list twice. "Power" is everyone's best alone, so one must take Cold.
+    for (const uint32_t id : {10u, 11u}) {
+        f.Station(id, id == 10 ? 590.f : 660.f, 500, 3, 1);
+        f.Reward(id, "A", 1, "Power", 200);
+        f.Reward(id, "B", 1, "Cold");
+    }
+    f.Station(12, 740, 500, 9, 0);
+    f.Reward(12, "End", 1, "Soul");
+    CheckFinaleLast(f.Run(), 12);
+    std::map<uint64_t, std::pair<int, std::string>> before;
+    const auto advice = [&] {
+        std::map<uint64_t, std::pair<int, std::string>> out;
+        for (const auto& rs : f.analyzer.LastPlan().runeshapes) out[rs.entityId] = {rs.order, rs.bestName};
+        return out;
+    };
+    before = advice();
+    CHECK(before[10].second != before[11].second && before[12].first == 3);
+    const std::vector<std::pair<std::string, int>> rows = {{"A", 1}, {"B", 1}};
+    CHECK(MatchPanelRecipes(f.analyzer.LastPlan(), rows).size() == 2);
+
+    // Detonated: the detonator is gone, then remnants complete one by one.
+    f.snap.Entities.erase(f.snap.Entities.begin() + 0);
+    f.Run();
+    CHECK(!f.analyzer.LastPlan().canPlan && advice() == before);
+    CHECK(Info(f.analyzer.LastPlan(), 12).finale && f.analyzer.LastPlan().inheritedRunes == 2);
+    stations[0].completed = 1;
+    f.Run();
+    CHECK(advice() == before && MatchPanelRecipes(f.analyzer.LastPlan(), rows).size() == 1);
+
+    // If planning goes on after a remnant completes, numbers never repeat.
+    f.snap.Entities.insert(f.snap.Entities.begin(), Entity(2, L"Metadata/MiscellaneousObjects/Expedition/ExpeditionDetonator", 500, 500));
+    f.Run();
+    std::unordered_set<int> orders;
+    for (const auto& rs : f.analyzer.LastPlan().runeshapes) CHECK(rs.order > 0 && orders.insert(rs.order).second);
+
+    // Another preset or another area starts clean.
+    f.settings.ActivePreset = RoutePreset::RuneStacking;
+    f.analyzer.InvalidateRoute();
+    CHECK(Info(f.Run(), 11).order == 0);
 }
 
 static void RuneFinaleSingleCharge() {
@@ -596,6 +681,8 @@ int main() {
         ExpeditionMods();
         LateExpeditionMods();
         PanelRecipe();
+        PanelNames();
+        AdviceSurvivesDetonation();
         RuneFinaleRarityOrder();
         RuneFinaleSingleCharge();
         std::cout << "All router tests passed.\n";
