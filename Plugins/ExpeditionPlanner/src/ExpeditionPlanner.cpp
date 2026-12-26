@@ -692,6 +692,7 @@ private:
     std::vector<RowItem> m_panelRows;
     std::vector<PlannerUi::PanelCombo> m_sortedCombos;
     int m_bestRow = -1;
+    std::string m_bestBadge = "BEST";
     uintptr_t m_panelList = 0;
     bool  m_hasPanelClip = false;
     float m_panelClipX0 = 0.0f, m_panelClipY0 = 0.0f, m_panelClipX1 = 0.0f, m_panelClipY1 = 0.0f;
@@ -735,6 +736,7 @@ private:
             plan.runeshapes.begin(), plan.runeshapes.end(),
             [](const auto& rs) { return !rs.completed && !rs.ignored && !rs.rewards.empty(); });
         const ExpRouter::PricedReward* bestRecipe = nullptr;
+        std::vector<std::pair<std::string, int>> panelRewards;
         int bestPriceRow = -1;
         float bestDiv = 0.0f;
         float bestChaos = 0.0f;
@@ -793,12 +795,25 @@ private:
                     m_bestRow = static_cast<int>(rows.size());
                 }
             }
+            panelRewards.emplace_back(name, qty);
             rows.push_back(std::move(item));
         }
         if (!useStackingMatch) m_bestRow = bestPriceRow;
-        // Finale recipes depend on the station, which this panel does not
-        // identify. The planner window shows them; a guessed badge would mislead.
-        if (plan.finaleMode) m_bestRow = -1;
+        m_bestBadge = "BEST";
+        if (plan.finaleMode && useStackingMatch) {
+            // Finale recipes depend on the station, so mark a row only once the
+            // panel's station is recognised. A guessed badge would mislead.
+            const auto pick = ExpRouter::MatchPanelRecipe(plan, panelRewards);
+            m_bestRow = pick.row;
+            if (pick.row >= 0) {
+                const auto& rs = plan.runeshapes[pick.station];
+                const auto& runes = rs.rewards.front().propagatingRunes;
+                m_bestBadge = "PICK";
+                if (rs.finale) m_bestBadge += " END";
+                else if (rs.order > 0) m_bestBadge += " #" + std::to_string(rs.order);
+                if (!rs.finale && !runes.empty()) m_bestBadge += "  " + runes;
+            }
+        }
         m_sortedCombos.clear();
         if (rows.empty()) {
             m_rsWindowAddr = m_rsListAddr = 0;
@@ -939,7 +954,7 @@ private:
             }
 
             if (isBest) {
-                const char* bestBadge = "BEST";
+                const char* bestBadge = m_bestBadge.c_str();
                 const ImVec2 bsz = ImGui::CalcTextSize(bestBadge);
                 const float bw = bsz.x + 12.0f;
                 const float bh = lineH + 4.0f;
@@ -962,8 +977,8 @@ private:
                 priceStr = buf;
             }
             const std::string text = priceStr.empty()
-                ? ("BEST  " + br.label)
-                : ("BEST  " + br.label + "  (" + priceStr + ")");
+                ? (m_bestBadge + "  " + br.label)
+                : (m_bestBadge + "  " + br.label + "  (" + priceStr + ")");
             const ImVec2 tsz = ImGui::CalcTextSize(text.c_str());
             const float padX = 10.0f;
             const float padY = 5.0f;

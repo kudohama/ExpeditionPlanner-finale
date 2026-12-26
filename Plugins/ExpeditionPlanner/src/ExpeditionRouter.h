@@ -231,6 +231,49 @@ struct PlanResult {
     std::vector<AreaModInfo>   areaMods;
 };
 
+struct PanelPick {
+    int row     = -1; // panel row to select
+    int station = -1; // index into PlanResult::runeshapes
+};
+
+// The game's recipe panel does not say which remnant it belongs to. Recognise
+// the remnant by the rewards listed, then find the row the plan recommends.
+// Returns no row when remnants with different advice fit equally well.
+inline PanelPick MatchPanelRecipe(const PlanResult& plan, const std::vector<std::pair<std::string, int>>& rows) {
+    PanelPick pick;
+    int bestHits = 0, bestExtra = 0;
+    bool ambiguous = false;
+    for (int i = 0; i < static_cast<int>(plan.runeshapes.size()); ++i) {
+        const auto& rs = plan.runeshapes[i];
+        if (rs.completed || rs.rewards.empty()) continue;
+        int hits = 0;
+        for (const auto& [name, count] : rows)
+            hits += std::any_of(rs.rewards.begin(), rs.rewards.end(),
+                                [&](const auto& rw) { return rw.name == name && rw.count == count; });
+        const int extra = std::abs(static_cast<int>(rs.rewards.size()) - static_cast<int>(rows.size()));
+        if (hits * 2 <= static_cast<int>(rows.size())) continue;
+        if (hits < bestHits || (hits == bestHits && extra > bestExtra)) continue;
+
+        const auto& want = rs.rewards.front();
+        int row = -1;
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            if (rows[r].first != want.name || rows[r].second != want.count) continue;
+            row = row < 0 ? r : -2; // the same reward twice: the runes tell them apart, the text cannot
+        }
+        const bool tie = hits == bestHits && extra == bestExtra;
+        if (!tie) {
+            bestHits = hits;
+            bestExtra = extra;
+            ambiguous = false;
+            pick = {row, i};
+        } else if (row != pick.row) {
+            ambiguous = true;
+        }
+    }
+    if (ambiguous || pick.row < 0) return {};
+    return pick;
+}
+
 inline std::string ToAsciiLower(std::string_view src) {
     std::string s;
     s.reserve(src.size());

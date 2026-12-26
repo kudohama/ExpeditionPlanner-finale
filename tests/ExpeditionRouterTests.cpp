@@ -481,6 +481,40 @@ static void RuneFinaleRarityOrder() {
     hostMods.clear();
 }
 
+static void PanelRecipe() {
+    const auto station = [](std::vector<std::pair<const char*, int>> rewards) {
+        RuneshapeInfo rs;
+        for (const auto& [name, count] : rewards) {
+            PricedReward rw;
+            rw.name = name;
+            rw.count = count;
+            rs.rewards.push_back(rw);
+        }
+        return rs;
+    };
+    using Rows = std::vector<std::pair<std::string, int>>;
+    PlanResult p; // rewards.front() is each station's recommendation
+    p.runeshapes = {station({{"Masterwork Rune", 1}, {"Perfect Orb of Transmutation", 1}, {"Perfect Orb of Augmentation", 1}}),
+                    station({{"Regal Orb", 3}, {"Perfect Orb of Transmutation", 1}}),
+                    station({{"Regal Orb", 1}, {"Chaos Orb", 1}})};
+    const Rows screenshot = {{"Perfect Orb of Transmutation", 1}, {"Perfect Orb of Augmentation", 1}, {"Masterwork Rune", 1}};
+    auto pick = MatchPanelRecipe(p, screenshot);
+    CHECK(pick.row == 2 && pick.station == 0);
+    pick = MatchPanelRecipe(p, {{"Perfect Orb of Transmutation", 1}, {"Regal Orb", 3}});
+    CHECK(pick.row == 1 && pick.station == 1);
+    CHECK(MatchPanelRecipe(p, {{"Mirror of Kalandra", 1}}).row == -1);
+    CHECK(MatchPanelRecipe(p, {}).row == -1);
+    // Two remnants with the same list: fine if the advice agrees, silent if not.
+    p.runeshapes.push_back(p.runeshapes[0]);
+    CHECK(MatchPanelRecipe(p, screenshot).row == 2);
+    std::swap(p.runeshapes[3].rewards[0], p.runeshapes[3].rewards[1]);
+    CHECK(MatchPanelRecipe(p, screenshot).row == -1);
+    p.runeshapes[3].completed = true;
+    CHECK(MatchPanelRecipe(p, screenshot).row == 2);
+    // One reward listed twice with different runes cannot be told apart.
+    CHECK(MatchPanelRecipe(p, {{"Regal Orb", 3}, {"Regal Orb", 3}}).row == -1);
+}
+
 static void RuneFinaleSingleCharge() {
     Fixture f;
     f.settings.ActivePreset = RoutePreset::RuneFinale;
@@ -561,6 +595,7 @@ int main() {
         RuneFinaleRecipeValue();
         ExpeditionMods();
         LateExpeditionMods();
+        PanelRecipe();
         RuneFinaleRarityOrder();
         RuneFinaleSingleCharge();
         std::cout << "All router tests passed.\n";
