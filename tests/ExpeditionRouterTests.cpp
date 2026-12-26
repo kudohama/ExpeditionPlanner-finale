@@ -377,6 +377,21 @@ static void RuneFinaleBudgetAndReplan() {
     CHECK(Info(p, 12).inRoute && Info(p, 11).inRoute && !Info(p, 13).inRoute && p.finaleHoles == 8);
 }
 
+static void RuneFinaleRecipeValue() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneFinale;
+    f.Station(10, 600, 500, 9, 0);
+    const auto add = [&](const char* name, float chaos, int weight, int size) {
+        f.Reward(10, name, chaos, "Power", weight);
+        recipes[10].back().recipe_size = size;
+    };
+    add("Shorter", 9000, 200, 8);
+    add("Orb of Chance", 5, 200, 9);
+    add("Mirror of Kalandra", 5000, 0, 9);
+    // Same length: value beats the rune weight. A longer recipe still beats value.
+    CHECK(Info(f.Run(), 10).bestName == "Mirror of Kalandra");
+}
+
 static void RuneFinalePriority() {
     CHECK(ClassifyRune("Opulent") == RuneTier::SPlus && ClassifyRune("Opulence") == RuneTier::SPlus);
     for (const auto r : {"Power", "death", "Rune of Bond"}) CHECK(ClassifyRune(r) == RuneTier::S);
@@ -423,6 +438,7 @@ int main() {
         RuneFinaleOrder();
         RuneFinaleBudgetAndReplan();
         RuneFinalePriority();
+        RuneFinaleRecipeValue();
         std::cout << "All router tests passed.\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

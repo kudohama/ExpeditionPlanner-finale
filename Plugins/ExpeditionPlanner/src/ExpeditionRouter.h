@@ -1535,11 +1535,11 @@ private:
         }
         auto& last = res.runeshapes[objs[finale].runeshapeIdx];
         last.finale = true;
-        // Nothing follows the finale: its longest recipe matters, not what it passes on.
+        // Nothing follows the finale: take its longest recipe, then the most valuable one.
         std::stable_sort(last.rewards.begin(), last.rewards.end(), [](const auto& a, const auto& b) {
             if (a.recipeSize != b.recipeSize) return a.recipeSize > b.recipeSize;
-            if (a.comboWeight != b.comboWeight) return a.comboWeight > b.comboWeight;
-            return a.totalDiv > b.totalDiv;
+            if (a.totalDiv != b.totalDiv) return a.totalDiv > b.totalDiv;
+            return a.comboWeight > b.comboWeight;
         });
         ApplyFrontRecipe(last);
         res.finaleHoles = last.holeCount;
